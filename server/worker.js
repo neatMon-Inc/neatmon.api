@@ -102,6 +102,7 @@ let unit_configuration;
  * REDIS / BULL QUEUE
  * ============================================================
  */
+const REDIS_TLS = process.env.REDIS_TLS === 'true';
 
 const queue = new bull(
     'data-queue',
