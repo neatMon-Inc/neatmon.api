@@ -352,6 +352,7 @@ app.post("/api/device/:p_guid", downloadLimit, async (request, response) => {
             "body": request.body,
             "length": length,
             'now': now,
+            "backup": request.body?.backup === true,
         }
 
         const deviceList = await database.collection('devices').find({

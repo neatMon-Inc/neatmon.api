@@ -5,6 +5,12 @@ const axios = require('axios');
 const ObjectId = require('bson').ObjectId
 const math = require('mathjs');
 const MongoClient = require("mongodb").MongoClient;
+const {
+    deviceTimestampToDate,
+    isBackupPayload,
+    dedupeMeasurements,
+    insertMeasurementBatch,
+} = require("./measurementTime");
 const FROM_NEATMON_IO = process.env.FROM_NEATMON_IO
 const CONNECTION_URL = process.env.MONGO_URL;
 const DATABASE_NAME = process.env.MONGO_DATABASE_NAME;
@@ -17,7 +23,7 @@ const REDIS_PASSWORD = process.env.REDIS_PASSWORD;
 const REDIS_HOST = process.env.REDIS_HOST;
 const REDIS_PORT = process.env.REDIS_PORT;
 const REDIS_DB = process.env.REDIS_DB || 0;
-let database, collection;
+let database, collection, mongoClient;
 
 const REDIS_TLS = process.env.REDIS_TLS !== 'false';
 
@@ -57,6 +63,7 @@ async function connectToDatabase() {
     console.log("Connecting to database");
     try {
         const client = await MongoClient.connect(CONNECTION_URL, { useNewUrlParser: true })
+        mongoClient = client
         database = client.db(DATABASE_NAME);
         console.log(DATABASE_COLLECTION);
         collection = database.collection(DATABASE_COLLECTION); // data storage
@@ -116,7 +123,7 @@ queue.process(async (job) => {
         }
         else console.log("Data appears to be zero length..")
 
-        const isBackup = job.data.backup === true
+        const isBackup = isBackupPayload(job.data)
         if (isBackup) 
         {
             console.log("Backup data received!  Enqueing smart formula reset")
@@ -135,9 +142,9 @@ queue.process(async (job) => {
         Object.keys(job.data.v).forEach((sensor) => {
             if (sensor === 'sys') {
                 job.data.v[sensor].forEach((entry) => {
-                    const timestamp = entry.ts
-                    timestamps.push(new Date(timestamp))
-                    if (entry.rs != null && timestamp != null) { // Signal strength
+                    const measuredAt = deviceTimestampToDate(entry.ts)
+                    timestamps.push(measuredAt)
+                    if (entry.rs != null && measuredAt) { // Signal strength
                         const id = new ObjectId()
                         docArray.push({
                             metadata: {
@@ -146,7 +153,7 @@ queue.process(async (job) => {
                                 sensor: sensor,
                                 type: 'rssi',
                             },
-                            timestamp: new Date(timestamp * 1000),
+                            timestamp: measuredAt,
                             data: entry.rs,
                         })
                         metadataSet.add(JSON.stringify({
@@ -157,7 +164,7 @@ queue.process(async (job) => {
                             alias: [''],
                         }))
                     }
-                    if (entry.sq != null && timestamp != null) { // Signal quality
+                    if (entry.sq != null && measuredAt) { // Signal quality
                         const id = new ObjectId()
                         docArray.push({
                             metadata: {
@@ -166,7 +173,7 @@ queue.process(async (job) => {
                                 sensor: sensor,
                                 type: 'rsrq',
                             },
-                            timestamp: new Date(timestamp * 1000),
+                            timestamp: measuredAt,
                             data: entry.sq,
                         })
                         metadataSet.add(JSON.stringify({
@@ -189,8 +196,16 @@ queue.process(async (job) => {
                 })
             } else {
                 job.data.v[sensor].forEach((entry) => {
-                    const timestamp = entry.ts
-                    timestamps.push(new Date(timestamp))
+                    const measuredAt = deviceTimestampToDate(entry.ts)
+                    timestamps.push(measuredAt)
+                    if (!measuredAt) {
+                        console.warn('[measurement-batch] Skipping sample with invalid device timestamp', {
+                            guid: job.data.guid,
+                            sensor,
+                            ts: entry.ts,
+                        })
+                        return
+                    }
                     Object.keys(entry).forEach((type) => {
                         if (type !== 'ts') {
                             if (typeof entry[type] === 'object' && entry[type] !== null) {
@@ -203,7 +218,7 @@ queue.process(async (job) => {
                                             sensor: sensor,
                                             type: type + ':' + index,
                                         },
-                                        timestamp: new Date(timestamp * 1000),
+                                        timestamp: measuredAt,
                                         data: dataPoint
                                     })
                                 })
@@ -234,7 +249,7 @@ queue.process(async (job) => {
                                         sensor: sensor,
                                         type: type,
                                     },
-                                    timestamp: new Date(timestamp * 1000),
+                                    timestamp: measuredAt,
                                     data: entry[type]
                                 })
                             }
@@ -394,41 +409,19 @@ queue.process(async (job) => {
         }
         else console.log("Device Configuration: No configuration keys saved.")
 
-        // This block of code filters out duplicate data
-        const promises = docArray.map(async (doc) => {
-            const check = await collection.findOne({
-                'metadata.guid': doc.metadata.guid,
-                'metadata.sensor': doc.metadata.sensor,
-                'metadata.type': doc.metadata.type,
-                'timestamp': doc.timestamp,
+        // Dedupe inside the payload first, then insert the batch together so
+        // an alert scan cannot observe a partially written backup.
+        const uniqueDocs = dedupeMeasurements(docArray)
+
+        if (uniqueDocs.length > 0) {
+            const insertResult = await insertMeasurementBatch(mongoClient, collection, uniqueDocs)
+            console.log('[measurement-batch] Inserted measurements', {
+                guid: job.data.guid,
+                backup: isBackup,
+                candidates: uniqueDocs.length,
+                inserted: insertResult.inserted,
+                transactional: insertResult.transactional,
             })
-            return {
-                value: doc,
-                include: check == null
-            }
-        })
-        const data_with_includes = await Promise.all(promises)
-        const filtered_data_with_includes = data_with_includes.filter(v => v.include)
-        const filtered_docs = filtered_data_with_includes.map(data => data.value)
-
-        // console.log('filtered_docs', filtered_docs)
-
-        if (filtered_docs.length > 0) {
-            await collection.insertMany(filtered_docs, (error, result) => {
-                // console.log(result)
-                if (result !== undefined) {
-
-                    // Object.values(result.insertedIds).forEach((id) => {
-                    //     console.log("Insert db _id:" + id);
-                    // })
-                    // console.log("To view the posted data go to http://localhost/api/device/" + result.insertedId);
-                    let combinedResponse = "{\"t\":\"" + Date.now() + "\"}";
-
-                    let json = JSON.parse(combinedResponse);
-                } else {
-                    console.log("Empty data object, nothing was inserted.")
-                }
-            });
         }
         else console.log("Data: No data to be inserted/received")
         console.log("Worker: Finished")
