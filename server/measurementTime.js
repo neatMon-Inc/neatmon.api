@@ -29,6 +29,61 @@ function isBackupPayload(jobData) {
     return Boolean(body && (body.backup === true || body.backup === 'true'))
 }
 
+/**
+ * Compare device timestamps that may be Unix seconds or milliseconds.
+ * Returns a negative number when `a` is earlier, a positive number when `a`
+ * is later, and 0 when either value is unusable or they are the same instant.
+ */
+function compareDeviceTimestamps(a, b) {
+    const aMs = deviceTimestampToDate(a)?.getTime()
+    const bMs = deviceTimestampToDate(b)?.getTime()
+    if (!Number.isFinite(aMs) || !Number.isFinite(bMs) || aMs === bMs) {
+        return 0
+    }
+    return aMs - bMs
+}
+
+/**
+ * Determine whether a reading falls inside a calibration's effective range.
+ *
+ * Canonical range:
+ *   timestamp >= startDate
+ *   timestamp <  endDate
+ *
+ * Device timestamps may be Unix seconds or milliseconds. Missing startDate
+ * means there is no lower bound. Missing endDate means there is no upper
+ * bound. An epoch-zero endDate is treated as open-ended for compatibility
+ * with existing calibration documents.
+ */
+function isCalibrationTimestampInRange(deviceTimestamp, calibration) {
+    const measuredAt = deviceTimestampToDate(deviceTimestamp)
+    if (!measuredAt || !calibration || typeof calibration !== 'object') {
+        return false
+    }
+
+    const timestampMs = measuredAt.getTime()
+    const hasStart = calibration.startDate !== null && calibration.startDate !== undefined
+    const endDateMs = calibration.endDate !== null && calibration.endDate !== undefined
+        ? new Date(calibration.endDate).getTime()
+        : null
+
+    // Existing data may represent no end date with epoch zero.
+    const hasEnd = endDateMs !== null && Number.isFinite(endDateMs) && endDateMs !== 0
+
+    if (hasStart) {
+        const startDateMs = new Date(calibration.startDate).getTime()
+        if (Number.isFinite(startDateMs) && timestampMs < startDateMs) {
+            return false
+        }
+    }
+
+    if (hasEnd && timestampMs >= endDateMs) {
+        return false
+    }
+
+    return true
+}
+
 function measurementKey(doc) {
     const time = doc?.timestamp instanceof Date ? doc.timestamp.getTime() : Number.NaN
     return [
@@ -114,6 +169,8 @@ async function insertMeasurementBatch(mongoClient, collection, docs) {
 
 module.exports = {
     deviceTimestampToDate,
+    compareDeviceTimestamps,
+    isCalibrationTimestampInRange,
     isBackupPayload,
     dedupeMeasurements,
     insertMeasurementBatch,

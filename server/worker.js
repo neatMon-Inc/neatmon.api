@@ -7,10 +7,24 @@ const math = require('mathjs');
 const MongoClient = require("mongodb").MongoClient;
 const {
     deviceTimestampToDate,
+    compareDeviceTimestamps,
+    isCalibrationTimestampInRange,
     isBackupPayload,
     dedupeMeasurements,
     insertMeasurementBatch,
 } = require("./measurementTime");
+const {
+    isDataSpikeFilterEnabled,
+    isValidCalibratedNumber,
+    createDataSpikeFilterState,
+    selectForwardingValue,
+} = require("./dataSpikeFilter");
+const {
+    ensureSpikeFilterStateIndexes,
+    loadSpikeFilterState,
+    saveSpikeFilterState,
+    resetSpikeFilterState,
+} = require("./spikeFilterState");
 const FROM_NEATMON_IO = process.env.FROM_NEATMON_IO
 const CONNECTION_URL = process.env.MONGO_URL;
 const DATABASE_NAME = process.env.MONGO_DATABASE_NAME;
@@ -69,6 +83,7 @@ async function connectToDatabase() {
         collection = database.collection(DATABASE_COLLECTION); // data storage
 
         unit_configuration = database.collection(DATABASE_CONFIG); // password storage
+        await ensureSpikeFilterStateIndexes(database)
         console.log("Connected to `" + DATABASE_NAME + ":" + DATABASE_CONFIG + ", " + DATABASE_COLLECTION + "`!");
     }
     catch (e) {
@@ -280,10 +295,15 @@ queue.process(async (job) => {
                         }
                         console.log('Organization\'s forwarding address: ' + newAddress)
 
+                        // Calibration and spike filtering change this clone only.
+                        // Backup packets are calibrated but do not advance live filter state.
                         const forwardingBody = await applyCalibrations(
                             database,
                             job.data.guid,
-                            job.data.body
+                            job.data.body,
+                            {
+                                isBackup,
+                            }
                         );
 
                         console.log('[CALIBRATION] Final forwarding payload:');
@@ -409,6 +429,9 @@ queue.process(async (job) => {
         }
         else console.log("Device Configuration: No configuration keys saved.")
 
+        // docArray still holds the original device values. Spike-filter
+        // rejections apply only to the forwarding payload, so historical and
+        // backup readings are inserted here.
         // Dedupe inside the payload first, then insert the batch together so
         // an alert scan cannot observe a partially written backup.
         const uniqueDocs = dedupeMeasurements(docArray)
@@ -477,12 +500,322 @@ function applyCompiledCalibration(compiled, symbol, rawValue) {
         return rawValue;
     }
 
-    return compiled.evaluate({
+    const value = compiled.evaluate({
         [symbol]: rawValue
+    });
+
+    // Non-finite formula output must not enter the spike-filter windows.
+    return isValidCalibratedNumber(value) ? value : null;
+}
+
+function buildFilterSignature(calibration) {
+    const filter = calibration.dataSpikeFilter || {};
+
+    return JSON.stringify({
+        formulaString: calibration.formulaString || '',
+        startDate: calibration.startDate || null,
+        endDate: calibration.endDate || null,
+        enabled: filter.enabled === true,
+        deltaType: filter.deltaType || 'absolute',
+        maxDelta: filter.maxDelta ?? null,
     });
 }
 
-async function applyCalibrations(database, guid, body) {
+async function getSpikeFilterState(database, guid, sensor, type, calibration) {
+    const saved = await loadSpikeFilterState(database, guid, sensor, type);
+    const currentSignature = buildFilterSignature(calibration);
+
+    if (saved && saved.filterSignature === currentSignature) {
+        return {
+            state: createDataSpikeFilterState({
+                acceptedWindow: saved.acceptedWindow,
+                candidateWindow: saved.candidateWindow,
+            }),
+            lastTimestamp: saved.lastTimestamp
+                ? new Date(saved.lastTimestamp).getTime()
+                : null,
+            filterSignature: currentSignature,
+            stateChanged: false,
+        };
+    }
+
+    // Do not evaluate new readings against state produced by different settings.
+    if (saved) {
+        console.log('[DATA_SPIKE_FILTER] Configuration changed; resetting state', {
+            guid,
+            sensor,
+            type,
+        });
+        await resetSpikeFilterState(database, guid, sensor, type);
+    }
+
+    return {
+        state: createDataSpikeFilterState(),
+        lastTimestamp: null,
+        filterSignature: currentSignature,
+        stateChanged: false,
+    };
+}
+
+function extractForwardingChannelReadings(calibratedBody, sensor, type) {
+    if (!calibratedBody?.v || !Array.isArray(calibratedBody.v[sensor])) {
+        return [];
+    }
+
+    const { key, index } = parseSensorType(type);
+    const readings = [];
+
+    calibratedBody.v[sensor].forEach((entry, originalIndex) => {
+        if (!entry || typeof entry !== 'object') {
+            return;
+        }
+        if (entry.ts === undefined || entry[key] === undefined) {
+            return;
+        }
+
+        let rawValue;
+        if (index !== null) {
+            if (!Array.isArray(entry[key]) || index < 0 || index >= entry[key].length) {
+                return;
+            }
+            rawValue = entry[key][index];
+        } else if (Array.isArray(entry[key])) {
+            // Whole-array formulas are calibrated before this per-channel pass.
+            return;
+        } else {
+            rawValue = entry[key];
+        }
+
+        readings.push({
+            originalIndex,
+            timestamp: entry.ts,
+            rawValue,
+            key,
+            index,
+        });
+    });
+
+    return readings;
+}
+
+function writeForwardingChannelValue(calibratedBody, sensor, reading, forwardingValue) {
+    const original = calibratedBody.v[sensor][reading.originalIndex];
+    const nextEntry = { ...original };
+
+    if (reading.index !== null) {
+        const nextArray = [...nextEntry[reading.key]];
+        nextArray[reading.index] = forwardingValue;
+        nextEntry[reading.key] = nextArray;
+    } else {
+        nextEntry[reading.key] = forwardingValue;
+    }
+
+    calibratedBody.v[sensor][reading.originalIndex] = nextEntry;
+}
+
+/**
+ * Calibrate every element of an array when the formula names the array
+ * without a channel index. Spike-filter state is per exact channel, so this
+ * path does not read or write it.
+ */
+function calibrateUnindexedArrayEntries(calibratedBody, sensor, key, symbol, compiled, calibration) {
+    const entries = calibratedBody?.v?.[sensor];
+    if (!Array.isArray(entries)) {
+        return false;
+    }
+
+    let applied = false;
+    calibratedBody.v[sensor] = entries.map((entry) => {
+        if (!entry || typeof entry !== 'object' || !Array.isArray(entry[key])) {
+            return entry;
+        }
+
+        applied = true;
+        const measuredAt = deviceTimestampToDate(entry.ts);
+        if (!measuredAt || !isCalibrationTimestampInRange(entry.ts, calibration)) {
+            return entry;
+        }
+
+        const nextEntry = { ...entry };
+        nextEntry[key] = entry[key].map((value) => {
+            try {
+                return applyCompiledCalibration(compiled, symbol, value);
+            } catch (error) {
+                console.error('[CALIBRATION_FORWARDING_VALUE_ERROR]', {
+                    sensor,
+                    timestamp: entry.ts,
+                    rawValue: value,
+                    error: error.message,
+                });
+                return null;
+            }
+        });
+        return nextEntry;
+    });
+
+    return applied;
+}
+
+/**
+ * Apply one calibration, then the optional Data Spike Filter, to one channel
+ * of the forwarding payload. Raw MongoDB documents are not modified.
+ *
+ * Backup packets may be calibrated but never advance live filter state.
+ * A timestamp that is not newer than the persisted live timestamp does not
+ * advance filter state either, and its calibrated value is forwarded as-is.
+ */
+async function applyCalibrationToForwardingChannel(
+    database,
+    calibratedBody,
+    guid,
+    sensorConfig,
+    calibration,
+    compiled,
+    options = {}
+) {
+    const sensor = sensorConfig.sensor;
+    const type = sensorConfig.type;
+    const symbol = sensorConfig.symbol || 'x';
+    const parsedType = parseSensorType(type);
+
+    if (parsedType.index === null) {
+        const calibratedArray = calibrateUnindexedArrayEntries(
+            calibratedBody,
+            sensor,
+            parsedType.key,
+            symbol,
+            compiled,
+            calibration
+        );
+        if (calibratedArray && isDataSpikeFilterEnabled(calibration.dataSpikeFilter)) {
+            console.warn('[DATA_SPIKE_FILTER] Array formula has no channel index; calibrated each element and left spike-filter state unchanged', {
+                guid,
+                sensor,
+                type,
+            });
+        }
+    }
+
+    const readings = extractForwardingChannelReadings(calibratedBody, sensor, type);
+
+    if (!readings.length) {
+        return;
+    }
+
+    readings.sort((a, b) => {
+        const byTime = compareDeviceTimestamps(a.timestamp, b.timestamp);
+        if (byTime !== 0) {
+            return byTime;
+        }
+        return a.originalIndex - b.originalIndex;
+    });
+
+    const filter = calibration.dataSpikeFilter;
+    const filterEnabled = isDataSpikeFilterEnabled(filter);
+    const isBackup = options.isBackup === true;
+    let stateInfo = null;
+
+    if (filterEnabled && !isBackup) {
+        stateInfo = await getSpikeFilterState(database, guid, sensor, type, calibration);
+    }
+
+    for (const reading of readings) {
+        const measuredAt = deviceTimestampToDate(reading.timestamp);
+        if (!measuredAt) {
+            continue;
+        }
+
+        // Outside the effective dates, keep the raw forwarding value.
+        if (!isCalibrationTimestampInRange(reading.timestamp, calibration)) {
+            continue;
+        }
+
+        let calibratedValue;
+        try {
+            calibratedValue = applyCompiledCalibration(compiled, symbol, reading.rawValue);
+        } catch (error) {
+            console.error('[CALIBRATION_FORWARDING_VALUE_ERROR]', {
+                guid,
+                sensor,
+                type,
+                timestamp: reading.timestamp,
+                rawValue: reading.rawValue,
+                error: error.message,
+            });
+            calibratedValue = null;
+        }
+
+        let forwardingValue = calibratedValue;
+
+        if (filterEnabled) {
+            const readingTimestampMs = measuredAt.getTime();
+            const step = selectForwardingValue({
+                isBackup,
+                calibratedValue,
+                state: stateInfo ? stateInfo.state : createDataSpikeFilterState(),
+                filter,
+                readingTimestampMs,
+                lastTimestampMs: stateInfo ? stateInfo.lastTimestamp : null,
+            });
+
+            // Backup and stale readings keep the calibrated value. Only a live
+            // reading that advances state can be withheld as a spike.
+            forwardingValue = step.forwardingValue;
+
+            if (step.advanced && stateInfo) {
+                // Record the timestamp even when the calibrated value was
+                // invalid, so the same older packet cannot later seed state.
+                stateInfo.lastTimestamp = readingTimestampMs;
+                stateInfo.stateChanged = true;
+                console.log('[DATA_SPIKE_FILTER]', {
+                    guid,
+                    sensor,
+                    type,
+                    timestamp: reading.timestamp,
+                    deltaType: filter.deltaType || 'absolute',
+                    maxDelta: filter.maxDelta,
+                    raw: reading.rawValue,
+                    calibrated: calibratedValue,
+                    forwarded: forwardingValue,
+                    rejected: step.rejected,
+                    rebased: step.rebased,
+                    acceptedWindow: stateInfo.state.acceptedWindow,
+                    candidateWindow: stateInfo.state.candidateWindow,
+                });
+            } else if (!isBackup) {
+                console.warn('[DATA_SPIKE_FILTER] Stale/duplicate reading does not advance state', {
+                    guid,
+                    sensor,
+                    type,
+                    timestamp: reading.timestamp,
+                    lastTimestamp: stateInfo ? stateInfo.lastTimestamp : null,
+                });
+            }
+        }
+
+        writeForwardingChannelValue(calibratedBody, sensor, reading, forwardingValue);
+    }
+
+    if (
+        filterEnabled &&
+        !isBackup &&
+        stateInfo &&
+        stateInfo.stateChanged &&
+        stateInfo.lastTimestamp !== null
+    ) {
+        await saveSpikeFilterState(
+            database,
+            guid,
+            sensor,
+            type,
+            stateInfo.state,
+            stateInfo.lastTimestamp,
+            stateInfo.filterSignature
+        );
+    }
+}
+
+async function applyCalibrations(database, guid, body, options = {}) {
     const calibratedBody = JSON.parse(JSON.stringify(body));
 
     const calibrations = await database.collection('formulas').find({
@@ -504,65 +837,25 @@ async function applyCalibrations(database, guid, body) {
             }
 
             const compiled = math.compile(calibration.formulaString);
-            
+
             console.log('[CALIBRATION] Applying formula', {
                 guid,
                 formulaId: calibration._id?.toString(),
                 formulaString: calibration.formulaString,
-                sensors: calibration.sensors
+                sensors: calibration.sensors,
+                dataSpikeFilter: calibration.dataSpikeFilter ?? null,
             });
 
             for (const sensorConfig of calibration.sensors) {
-                const sensor = sensorConfig.sensor;
-                const type = sensorConfig.type;
-                const symbol = sensorConfig.symbol || 'x';
-
-                if (!calibratedBody.v || !Array.isArray(calibratedBody.v[sensor])) {
-                    continue;
-                }
-
-                const { key, index } = parseSensorType(type);
-
-                calibratedBody.v[sensor] = calibratedBody.v[sensor].map((entry) => {
-                    if (!entry || typeof entry !== 'object') {
-                        return entry;
-                    }
-
-                    if (entry[key] === undefined) {
-                        return entry;
-                    }
-
-                    const nextEntry = { ...entry };
-                    const rawValue = nextEntry[key];
-
-                    if (Array.isArray(rawValue)) {
-                        const nextArray = [...rawValue];
-
-                        if (index === null) {
-                            nextEntry[key] = nextArray.map((value) => {
-                                return applyCompiledCalibration(compiled, symbol, value);
-                            });
-                        } else if (index >= 0 && index < nextArray.length) {
-                            nextArray[index] = applyCompiledCalibration(
-                                compiled,
-                                symbol,
-                                nextArray[index]
-                            );
-
-                            nextEntry[key] = nextArray;
-                        }
-
-                        return nextEntry;
-                    }
-
-                    if (index !== null) {
-                        return entry;
-                    }
-
-                    nextEntry[key] = applyCompiledCalibration(compiled, symbol, rawValue);
-
-                    return nextEntry;
-                });
+                await applyCalibrationToForwardingChannel(
+                    database,
+                    calibratedBody,
+                    guid,
+                    sensorConfig,
+                    calibration,
+                    compiled,
+                    options
+                );
             }
         } catch (error) {
             console.error('[CALIBRATION_FORWARDING_ERROR]', {
