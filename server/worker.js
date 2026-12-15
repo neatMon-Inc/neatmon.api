@@ -48,6 +48,14 @@ const {
     saveSpikeFilterState,
     resetSpikeFilterState
 } = require('./spikeFilterState');
+const {
+    unpackBackupFile
+} = require('./backupFile');
+const {
+    buildJobDoc,
+    applyControlAcks,
+    applyCommandAck
+} = require('./deviceIngest');
 
 
 /**
@@ -1181,6 +1189,90 @@ queue.process(async (job) => {
         );
     }
 });
+
+
+/**
+ * ============================================================
+ * BACKUP FILE PROCESSOR
+ * ============================================================
+ */
+
+/**
+ * Unpack a backup file uploaded by the AMN Connect app (queued by the API
+ * as a 'backup-file' job after its CRC and structure were checked).
+ *
+ * Each node payload in the file goes through the same steps as a live post:
+ * its control and command responses are applied, then it is queued as a
+ * normal job for the data queue processor above, marked "backup": true and
+ * without a length (no sys/bytes reading).
+ *
+ * @param {Object} job Bull job with data { guid, body, now }.
+ */
+async function processBackupFile(job) {
+    if (!database || !collection) {
+        console.log(
+            'Database: Re-establishing connection...'
+        );
+
+        await connectToDatabase();
+    }
+
+    const guid =
+        sanitizeGuid(job.data.guid);
+
+    const now =
+        new Date(job.data.now);
+
+    try {
+        const payloads =
+            unpackBackupFile(job.data.body);
+
+        console.log(
+            `Backup file: ${payloads.length} entries for ${guid}`
+        );
+
+        for (const payload of payloads) {
+            applyControlAcks(
+                database,
+                guid,
+                payload.ctrl
+            );
+
+            applyCommandAck(
+                database,
+                guid,
+                payload.cfg
+            );
+
+            await queue.add(
+                buildJobDoc(
+                    guid,
+                    payload,
+                    now,
+                    undefined,
+                    true
+                )
+            );
+        }
+
+        console.log(
+            `Backup file: queued ${payloads.length} entries for ${guid}`
+        );
+    } catch (e) {
+        console.log(
+            `Backup file: error while unpacking the file for ${guid}`
+        );
+
+        console.log(e);
+
+        throw e;
+    }
+}
+
+queue.process(
+    'backup-file',
+    processBackupFile
+);
 
 
 /**

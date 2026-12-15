@@ -19,6 +19,8 @@ const crypto = require("crypto");
 const crc32 = require('crc/crc32');
 const rateLimit = require('express-rate-limit');
 const sanitize = require("sanitize-filename");
+const { isBackupFile, checkBackupFile } = require('./backupFile');
+const { buildJobDoc, applyControlAcks, applyCommandAck } = require('./deviceIngest');
 
 INSIDE_NEATMON = process.env.INSIDE_NEATMON
 console.log(INSIDE_NEATMON)
@@ -104,7 +106,10 @@ const server = http.createServer({}, app).listen(5000, async () => {
 server.keepAliveTimeout = (60 * 1000) + 1000;
 server.headersTimeout = (60 * 1000) + 2000;
 
-app.use(BodyParser.text({ type: 'application/json' }))
+app.use(BodyParser.text({
+    type: 'application/json',
+    verify: (req, res, buf) => { req.rawBody = buf; } // Exact bytes received, for the CRC of backup files
+}))
 app.use((req, res, next) => {
     if (req.body) {
         if (typeof req.body == 'string') {
@@ -317,6 +322,11 @@ app.post("/api/device/:p_guid", downloadLimit, async (request, response) => {
         console.log("\tFW:\t" + request.body.fw); // not included in every post
         console.log("\tPN:\t" + request.body.pn); // not included in every post
         console.log("Post/Length:\t" + length);
+
+        // Backup file uploaded by the AMN Connect app: many node payloads in one body
+        const backupFile = isBackupFile(request.body);
+        if (backupFile) console.log("Post/Backup file:\tyes");
+
         console.log("Post/CRC-32:");
         if (!incomingCRC) { // Older firmware support without CRC checks
             console.log("WARNING: No CRC included in post, skipping CRC checks.  Recommend updating firmware, contact nM support.")
@@ -324,7 +334,9 @@ app.post("/api/device/:p_guid", downloadLimit, async (request, response) => {
         else {
             incomingCRC = incomingCRC.toLowerCase();
             console.log("\tProvided:\t0x" + incomingCRC);
-            const bufferData = Buffer.from(JSON.stringify(request.body), 'utf8');
+            // A backup file's CRC is checked over the bytes received: re-serializing the parsed body
+            //   would reorder its integer-like "v" keys when the node's clock moved backwards
+            const bufferData = backupFile ? request.rawBody : Buffer.from(JSON.stringify(request.body), 'utf8');
             const calculatedIncomingCRC = crc32(bufferData).toString(16);
             console.log("\tCalculated:\t0x" + calculatedIncomingCRC);
             console.log(JSON.stringify(request.body));
@@ -335,128 +347,38 @@ app.post("/api/device/:p_guid", downloadLimit, async (request, response) => {
             else console.log("\tCRC-32:\tOK");
         }
 
-        // If these are not included in the body, they will not be used in the db insert
-        var m_hw_id = request.body.hw;
-        var m_fw_id = request.body.fw;
-        var m_pn_id = request.body.pn;
-
-        const doc = {
-            "guid": request.params.p_guid,
-            "hw": m_hw_id,
-            "fw": m_fw_id,
-            "pn": m_pn_id,
-            "d": m_date,
-            "cfg": request.body.cfg,
-            "s": request.body.s,
-            "v": request.body.v,
-            "body": request.body,
-            "length": length,
-            'now': now,
+        if (backupFile) {
+            const backupFileError = checkBackupFile(request.body);
+            if (backupFileError) {
+                console.log("\t" + backupFileError);
+                return response.status(400).send({ err: backupFileError });
+            }
         }
+
+        const doc = buildJobDoc(request.params.p_guid, request.body, now, length);
 
         const deviceList = await database.collection('devices').find({
             serial: { $regex: new RegExp(doc.guid), $options: 'i' } // Case-insensitive matching
         }).toArray();
 
         if (deviceList.length > 0) {
-            const job = await queue.add(doc);
+            if (backupFile) {
+                // The worker unpacks the file and queues each node payload as a normal job
+                const job = await queue.add('backup-file', { guid: doc.guid, body: request.body, now: now });
+            }
+            else {
+                const job = await queue.add(doc);
+            }
         } else {
             console.log(`Error:\n\tDevice with GUID ${doc.guid} does not exist, data will not be inserted`);
             return response.status(404).send({ error: 'Error with post' });
         }
 
         // Check for control request responses before sending a response
-        const controlsExecuted = request.body.ctrl;
-
-        // Update controlQueue documents by setting the executed field with a timestamp and setting the status field
-        // Adding a timestamp to the executed field prevents the control from being sent again
-        if (controlsExecuted && Object.keys(controlsExecuted).length > 0) {
-            console.log("Control Record(s): ");
-
-            // Loop through each control response object
-            controlsExecuted.forEach((ctrlResp) => {
-                const controlShortId = ctrlResp.id;  // Use the short_id to identify the controlQueue document
-
-                // Proceed only if a valid controlShortId exists
-                if (controlShortId?.length) {
-                    const controlDate = new Date(ctrlResp.ts * 1000);
-                    const controlStat = ctrlResp.stat;  // Get the status of the control acknowledgment
-
-                    console.log("\tShort Object ID " + controlShortId);
-                    console.log("\t\tDate    \t" + controlDate);
-                    console.log("\t\tStatus  \t" + controlStat);
-
-                    // Update the controlQueue record by setting the executed timestamp and status
-                    const updateResult = database.collection('controlQueue').updateOne({
-                        short_id: controlShortId,
-                        guid: doc.guid
-                    }, {
-                        $set: {
-                            executed: controlDate,  // Set executed timestampt to prevent re-sending
-                            stat: controlStat       // Update control status
-                        }
-                    });
-
-                    // If no matching document is found, log a warning message
-                    if (updateResult.modifiedCount === 0) {
-                        console.log("Control document not found in controlQueue");
-                    }
-                    else {
-                        console.log("\tControl document updated in controlQueue");
-                    }
-                }
-                else {
-                    console.log("Warning: Received control without a short_id");
-                }
-            });
-        }
+        applyControlAcks(database, doc.guid, request.body.ctrl);
 
         // Check for command request responses in the incoming request body
-        const commandExecuted = request.body.cfg;
-
-        // If there are executed commands, update their executed field with a timestamp in the commandQueue
-        // Adding a timestamp to the executed field prevents the command from being sent again
-        if (commandExecuted && Object.keys(commandExecuted).length > 0) {
-
-            // Use the short_id to identify the commandQueue document
-            const commandShortId = commandExecuted.id;  // last 5 digits of the event ID for identification
-
-            // Proceed only if a valid commandShortId exists
-            if (commandShortId) {
-                const commandDate = new Date(commandExecuted.ts * 1000);
-                const commandStat = commandExecuted.stat;  // Get the status of the command acknowledgment
-
-                console.log("Command Record(s): ");
-                console.log("\tShort Object ID " + commandShortId);
-                console.log("\t\tDate    \t" + commandDate);
-                console.log("\t\tStatus  \t" + commandStat);
-
-                // Search for the matching command document in the database by short ID and GUID
-                console.log("Searching for database record with short ID " + commandShortId + " and GUID " + doc.guid);
-
-                // Update the commandQueue record by setting the executed timestamp and status
-                const updateResult = database.collection('commandQueue').updateOne({
-                    short_id: commandShortId,
-                    guid: doc.guid
-                }, {
-                    $set: {
-                        executed: commandDate,  // Set executed timestamp to prevent re-sending
-                        stat: commandStat       // Update command status
-                    }
-                });
-
-                // If no matching document is found, log a warning message
-                if (updateResult.modifiedCount != 0) {
-                    console.log("\tCommand document updated in commandQueue");
-                }
-                else {
-                    console.log("\tCommand document not found in commandQueue");
-                }
-            }
-            else {
-                console.log("Warning: Received command without a short_id");
-            }
-        }
+        applyCommandAck(database, doc.guid, request.body.cfg);
 
         // Grab any controls that are available for device that have not been executed yet
         const controlList = await database.collection('controlQueue').find({ guid: doc.guid, executed: "" }).toArray();

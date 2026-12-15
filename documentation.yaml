@@ -18,6 +18,13 @@ paths:
       description: >
         Devices post data to the API with optional firmware/configuration/command responses in return.
         Requests must include a CRC32 header named `x-crc32` that matches the body checksum. Responses will include a matching `x-crc32` header.
+
+
+        Backup files: a body with a numeric top-level `ts` is a backup file uploaded by the AMN Connect app
+        (`/backupN.json` from the node). It holds `id`, `hw`, `fw`, `ts` (reference time, epoch seconds), `bkpCnt`
+        and `v`, whose keys are offsets in seconds from `ts` and whose values are node payloads with each reading's
+        `ts` replaced by its offset `o`. Its CRC is checked over the bytes received. It is queued whole and answered
+        like any other post; the worker unpacks it into node payloads marked `"backup": true`.
       parameters:
         - name: p_guid
           in: path
@@ -80,7 +87,7 @@ paths:
                     items:
                       $ref: '#/components/schemas/relay'
         '400':
-          description: Bad request, malformed JSON, or CRC mismatch
+          description: Bad request, malformed JSON, CRC mismatch, or an invalid backup file
         '500':
           description: Internal server error
 
