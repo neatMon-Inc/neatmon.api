@@ -329,6 +329,10 @@ app.post("/api/device/:p_guid", downloadLimit, async (request, response) => {
 
         console.log("Post/CRC-32:");
         if (!incomingCRC) { // Older firmware support without CRC checks
+            if (backupFile) { // The CRC is required for backup files: it is the check that the file arrived whole
+                console.log("\tCRC-32:\tMissing, required for backup files");
+                return response.status(400).send({ err: 'CRC-32 required for backup files' });
+            }
             console.log("WARNING: No CRC included in post, skipping CRC checks.  Recommend updating firmware, contact nM support.")
         }
         else {
