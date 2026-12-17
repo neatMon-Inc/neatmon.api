@@ -138,6 +138,9 @@ paths:
                           type: string
                         type:
                           type: string
+                        alias:
+                          type: string
+                          description: Name given to the sensor channel; present only when one is defined
                     data:
                       type: number
         '400':

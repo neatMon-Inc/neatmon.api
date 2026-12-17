@@ -518,6 +518,18 @@ app.get("/api/device/data/:p_guid", downloadLimit, verifyOrgSignature, async (re
         if (result.length > maxResults) {
             return response.status(400).json({ "Error": "Query results exceed limits. Reduce requested range." });
         }
+
+        // Add the sensor alias, when one is defined, to each reading
+        const sensors = await database.collection('sensors').find({ guid: m_guid }).toArray();
+        const aliases = {};
+        sensors.forEach((s) => { aliases[s.sensor + '/' + s.node] = s.alias; });
+
+        result.forEach((reading) => {
+            const [node, index] = String(reading.metadata?.type).split(':'); // "t" or array channel "dep:2"
+            const alias = (aliases[reading.metadata?.sensor + '/' + node] || [])[index || 0];
+            if (alias) reading.metadata.alias = alias;
+        });
+
         response.send(result);
     } catch (e) {
         console.error("Error:\tParsing incoming request failed\n", e);
