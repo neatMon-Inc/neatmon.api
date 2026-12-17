@@ -114,6 +114,8 @@ test('checkBackupFile: each error', () => {
         [(b) => { b.v.abc = {}; }, /"abc" is not an integer/],
         [(b) => { b.v['5'] = [1]; }, /entry "5" is not an object/],
         [(b) => { b.v['0'].v = []; }, /has a v that is not an object/],
+        [(b) => { delete b.v['0'].v; }, /has no v/],
+        [(b) => { b.v['0'].ctrl = { id: 'a1b2c', ts: 1000, stat: 1 }; }, /ctrl that is not an array/],
         [(b) => { b.v['0'].v.a[0].o = 1.5; }, /o is not an integer/],
     ];
     for (const [change, message] of cases) {

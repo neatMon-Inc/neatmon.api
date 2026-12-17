@@ -55,8 +55,10 @@ function checkBackupFile(body) {
         const entry = body.v[key];
         if (!isPlainObject(entry))
             return 'Backup file: entry "' + key + '" is not an object';
+        if (entry.ctrl !== undefined && !Array.isArray(entry.ctrl))
+            return 'Backup file: entry "' + key + '" has a ctrl that is not an array';
         if (entry.v === undefined)
-            continue;
+            return 'Backup file: entry "' + key + '" has no v';
         if (!isPlainObject(entry.v))
             return 'Backup file: entry "' + key + '" has a v that is not an object';
 
