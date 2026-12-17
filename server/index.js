@@ -364,7 +364,8 @@ app.post("/api/device/:p_guid", downloadLimit, async (request, response) => {
         if (deviceList.length > 0) {
             if (backupFile) {
                 // The worker unpacks the file and queues each node payload as a normal job
-                const job = await queue.add('backup-file', { guid: doc.guid, body: request.body, now: now });
+                const job = await queue.add('backup-file', { guid: doc.guid, body: request.body, now: now },
+                    { attempts: 5, backoff: { type: 'exponential', delay: 5000 } }); // retried after 5, 10, 20 and 40 s
             }
             else {
                 const job = await queue.add(doc);

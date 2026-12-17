@@ -1231,33 +1231,51 @@ async function processBackupFile(job) {
             `Backup file: ${payloads.length} entries for ${guid}`
         );
 
-        for (const payload of payloads) {
-            applyControlAcks(
-                database,
-                guid,
-                payload.ctrl
-            );
-
-            applyCommandAck(
-                database,
-                guid,
-                payload.cfg
-            );
-
-            await queue.add(
-                buildJobDoc(
+        /*
+         * Queue every entry in one Redis transaction: all or none, so a
+         * retry of this job never queues an entry twice.
+         */
+        await queue.addBulk(
+            payloads.map((payload) => ({
+                data: buildJobDoc(
                     guid,
                     payload,
                     now,
                     undefined,
                     true
                 )
-            );
-        }
+            }))
+        );
 
         console.log(
             `Backup file: queued ${payloads.length} entries for ${guid}`
         );
+
+        /*
+         * Command acknowledgments come after the entries are queued. An error
+         * here is logged and does not fail the job, which would re-queue them.
+         */
+        for (const payload of payloads) {
+            try {
+                applyControlAcks(
+                    database,
+                    guid,
+                    payload.ctrl
+                );
+
+                applyCommandAck(
+                    database,
+                    guid,
+                    payload.cfg
+                );
+            } catch (e) {
+                console.log(
+                    `Backup file: error while applying acknowledgments for ${guid}`
+                );
+
+                console.log(e);
+            }
+        }
     } catch (e) {
         console.log(
             `Backup file: error while unpacking the file for ${guid}`
