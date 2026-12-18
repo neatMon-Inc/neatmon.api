@@ -459,6 +459,97 @@ function applyDataSpikeFilterValue(
 }
 
 
+/**
+ * Decide whether a reading may advance the live Data Spike Filter.
+ *
+ * Backup packets, unusable timestamps, and readings that are not strictly
+ * newer than the persisted live timestamp must not move filter state.
+ * Callers keep the calibrated value for those readings instead of replacing
+ * it with a spike rejection.
+ *
+ * @param {boolean} isBackup True when the payload is historical/backup data.
+ * @param {number} readingTimestampMs Normalized reading time in milliseconds.
+ * @param {number|null|undefined} lastTimestampMs Persisted live timestamp.
+ * @returns {boolean} True when live filter state should advance.
+ */
+function shouldAdvanceLiveSpikeFilter(
+    isBackup,
+    readingTimestampMs,
+    lastTimestampMs
+) {
+    if (isBackup === true) {
+        return false;
+    }
+
+    if (!Number.isFinite(readingTimestampMs)) {
+        return false;
+    }
+
+    if (
+        lastTimestampMs != null &&
+        readingTimestampMs <= lastTimestampMs
+    ) {
+        return false;
+    }
+
+    return true;
+}
+
+
+/**
+ * Choose the value placed in the third-party forwarding payload.
+ *
+ * Live in-order readings pass through the Data Spike Filter. Backup readings
+ * and readings older than or equal to the live timestamp keep their
+ * calibrated value, and filter windows are left unchanged.
+ *
+ * @param {Object} input Forwarding decision inputs.
+ * @param {boolean} input.isBackup Backup/historical payload.
+ * @param {*} input.calibratedValue Calibrated engineering value.
+ * @param {Object} input.state Mutable filter state.
+ * @param {Object|null|undefined} input.filter Data Spike Filter configuration.
+ * @param {number} input.readingTimestampMs Normalized reading time in ms.
+ * @param {number|null|undefined} input.lastTimestampMs Persisted live time.
+ * @returns {{forwardingValue:*, rejected:boolean, rebased:boolean, advanced:boolean}}
+ */
+function selectForwardingValue({
+    isBackup,
+    calibratedValue,
+    state,
+    filter,
+    readingTimestampMs,
+    lastTimestampMs,
+}) {
+    if (
+        !shouldAdvanceLiveSpikeFilter(
+            isBackup,
+            readingTimestampMs,
+            lastTimestampMs
+        )
+    ) {
+        return {
+            forwardingValue: calibratedValue,
+            rejected: false,
+            rebased: false,
+            advanced: false,
+        };
+    }
+
+    const step = applyDataSpikeFilterValue(
+        calibratedValue,
+        state,
+        filter
+    );
+
+    return {
+        forwardingValue: step.value,
+        rejected: step.rejected,
+        rebased: step.rebased,
+        advanced: true,
+    };
+}
+
+
 module.exports = {
     DATA_SPIKE_WINDOW_SIZE,
     DATA_SPIKE_REBASE_COUNT,
@@ -471,5 +562,7 @@ module.exports = {
     computeDeviation,
     isWithinThreshold,
     areCandidatesConsistent,
-    applyDataSpikeFilterValue
+    applyDataSpikeFilterValue,
+    shouldAdvanceLiveSpikeFilter,
+    selectForwardingValue,
 };

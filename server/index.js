@@ -359,7 +359,7 @@ app.post("/api/device/:p_guid", downloadLimit, async (request, response) => {
             }
         }
 
-        const doc = buildJobDoc(request.params.p_guid, request.body, now, length);
+        const doc = buildJobDoc(request.params.p_guid, request.body, now, length, request.body?.backup === true);
 
         const deviceList = await database.collection('devices').find({
             serial: { $regex: new RegExp(doc.guid), $options: 'i' } // Case-insensitive matching
